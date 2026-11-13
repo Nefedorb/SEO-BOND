@@ -1,0 +1,4 @@
+# Minimal runtime; optional lxml is supported by the vendored parser.
+beautifulsoup4>=4.12,<5
+requests>=2.32.4,<3
+defusedxml>=0.7.1,<1

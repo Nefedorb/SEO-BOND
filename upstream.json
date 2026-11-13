@@ -1,0 +1,25 @@
+{
+  "repository": "https://github.com/AgriciDaniel/claude-seo",
+  "commit": "4b99de2f7de7e7d5247042e5fb5b4ea9368ef734",
+  "license": "MIT",
+  "files": [
+    {
+      "upstream_path": "scripts/parse_html.py",
+      "vendored_path": "vendor/claude_seo/parse_html.py",
+      "sha256": "b6e8f6c5c50a3e68bd391bac51397bf4b2ddef43767df104771b6fea5b330b95",
+      "modified": false
+    },
+    {
+      "upstream_path": "scripts/url_safety.py",
+      "vendored_path": "vendor/claude_seo/url_safety.py",
+      "sha256": "db5cb78979024baaac56ed32a860213d87147689c99df2d38b1dbfa135c784c8",
+      "modified": false
+    },
+    {
+      "upstream_path": "LICENSE",
+      "vendored_path": "vendor/claude_seo/LICENSE",
+      "sha256": "67a81308957d30e48bc7eda07c2f52db68ccc34845c587416286293fbebc2f16",
+      "modified": false
+    }
+  ]
+}

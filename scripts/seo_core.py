@@ -1,0 +1,541 @@
+"""Evidence-first, bounded public SEO snapshots and comparable change reports."""
+from __future__ import annotations
+
+import csv
+from datetime import datetime, timezone
+from fnmatch import fnmatchcase
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import re
+import sys
+from urllib.parse import urldefrag, urljoin, urlsplit, urlunsplit
+
+VENDOR = Path(__file__).resolve().parents[1] / 'vendor' / 'claude_seo'
+sys.path.insert(0, str(VENDOR))
+from parse_html import parse_html  # MIT vendored module, pinned in upstream.json
+from url_safety import safe_requests_session, validate_url_strict, URLSafetyError, is_safe_ip
+from bs4 import BeautifulSoup
+from defusedxml import ElementTree
+import requests
+
+SCHEMA_VERSION = 'seo-yandex/1'
+MAX_BODY = 8 * 1024 * 1024
+USER_AGENT = 'CodexSEOYandex/0.1 (read-only site audit)'
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+def sha(data: bytes):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding='utf-8-sig'))
+
+
+def write_json(path, data):
+    Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
+
+
+def new_output(path):
+    path = Path(path).resolve()
+    if path.exists() and any(path.iterdir()):
+        raise ValueError('Output directory must be new or empty; existing evidence is not overwritten.')
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def clean_url(url):
+    """Public audit keys omit query/fragment; credentials in URLs are rejected."""
+    if re.search(r'[\x00-\x20<>"\\]',url):
+        raise ValueError('URL contains unencoded whitespace or escaped-markup characters.')
+    parts = urlsplit(url)
+    if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username or parts.password:
+        raise ValueError('Expected an HTTP(S) URL without credentials.')
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path or '/', '', ''))
+
+
+def url_key(url):
+    return sha(clean_url(url).encode())[:20]
+
+
+def project_config(path):
+    data = read_json(path)
+    website = clean_url(data['website'])
+    host = urlsplit(website).hostname
+    allowed = set(data.get('seo_toolkit', {}).get('allowed_hosts', [host, 'www.'+host.removeprefix('www.')]))
+    if host not in allowed:
+        raise ValueError('Website host must be present in allowed_hosts.')
+    return data, website, allowed
+
+
+def robots_groups(text):
+    """Parse distinct user-agent groups; consecutive agent lines share one group."""
+    groups, agents, rules = [], [], []
+    has_directive = False
+    for raw in text.splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if ':' not in line:
+            continue
+        key, value = (part.strip() for part in line.split(':', 1))
+        key = key.lower()
+        if key == 'user-agent':
+            if has_directive:
+                groups.append((agents, rules))
+                agents, rules, has_directive = [], [], False
+            agents.append(value.lower())
+        elif key in ('allow', 'disallow') and agents:
+            has_directive = True
+            if value:
+                rules.append((key, value))
+    if agents:
+        groups.append((agents, rules))
+    return groups
+
+
+def robots_allowed(text, url, agent=USER_AGENT):
+    """Most specific agent, longest matching path, Allow wins an equal match."""
+    agent = agent.lower()
+    matching = []
+    for agents, rules in robots_groups(text):
+        specificity = max((0 if a == '*' else len(a) for a in agents if a == '*' or a in agent), default=-1)
+        if specificity >= 0:
+            matching.append((specificity, rules))
+    if not matching:
+        return True
+    best = max(x[0] for x in matching)
+    path = urlsplit(url).path or '/'
+    candidates = []
+    for specificity, rules in matching:
+        if specificity != best:
+            continue
+        for directive, pattern in rules:
+            end = pattern.endswith('$')
+            value = pattern[:-1] if end else pattern
+            regex = '^' + re.escape(value).replace(r'\*', '.*') + ('$' if end else '')
+            if re.search(regex, path):
+                candidates.append((len(value.replace('*', '')), directive == 'allow'))
+    return max(candidates)[1] if candidates else True
+
+
+def xml_urls(body):
+    """Return sitemap type and URLs. External entities and DTDs are forbidden."""
+    root = ElementTree.fromstring(body, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+    kind = root.tag.rsplit('}', 1)[-1]
+    if kind not in ('sitemapindex', 'urlset'):
+        raise ValueError('XML is not a sitemap or sitemap index.')
+    return kind, [node.text.strip() for node in root.iter() if node.tag.rsplit('}', 1)[-1] == 'loc' and node.text]
+
+
+def extract_page(record, body):
+    page = {key: record.get(key) for key in ('requested_url', 'url', 'status', 'final_status', 'location', 'chain', 'content_type', 'error', 'body_file')}
+    page['key'] = url_key(page['requested_url'])
+    if body is None:
+        page['html_available'] = False
+        return page
+    page['body_sha256'] = sha(body)
+    is_html = 'html' in str(page.get('content_type', '')).lower() or body.lstrip().lower().startswith((b'<!doctype html', b'<html'))
+    page['html_available'] = is_html
+    if not is_html:
+        return page
+    declared = re.search(r'charset\s*=\s*[\"\']?([A-Za-z0-9_-]+)', str(page.get('content_type','')), re.I)
+    if not declared:
+        declared = re.search(r'charset\s*=\s*[\"\']?([A-Za-z0-9_-]+)', body[:4096].decode('ascii',errors='ignore'), re.I)
+    encoding = declared.group(1) if declared else 'utf-8'
+    try: text = body.decode(encoding, errors='replace')
+    except LookupError: text = body.decode('utf-8', errors='replace')
+    soup = BeautifulSoup(text, 'html.parser')
+    # Tilda stores JSON containing escaped HTML inside textarea. Those aren't navigable links
+    # or visible headings. BeautifulSoup may parse nested markup there, so remove inert content.
+    for node in soup.find_all(['textarea','template']):
+        node.decompose()
+    parsed = parse_html(str(soup), page['url'])
+    schema_errors = []
+    for index, node in enumerate(soup.find_all('script', type='application/ld+json')):
+        try:
+            json.loads(node.get_text())
+        except (ValueError, TypeError):
+            schema_errors.append(index)
+    canonical = parsed['canonical']
+    links=[]
+    for link in parsed['links']['internal']:
+        try: links.append({'href':clean_url(link['href']),'text':link['text']})
+        except ValueError: continue
+    page.update(title=parsed['title'], description=parsed['meta_description'], canonical=canonical,
+                canonical_absolute=urljoin(page['url'], canonical) if canonical else None,
+                h1=parsed['h1'], h2=parsed['h2'], h3=parsed['h3'], meta_robots=parsed['meta_robots'],
+                html_lang=soup.html.get('lang') if soup.html else None,
+                viewport=bool(soup.find('meta', attrs={'name':re.compile('^viewport$', re.I)})),
+                schema=parsed['schema'], schema_json_errors=schema_errors,
+                image_count=len(parsed['images']), images_without_alt=sum(x.get('alt') is None for x in parsed['images']),
+                links=links, decoded_charset=encoding,
+                word_count=parsed['word_count'])
+    return page
+
+
+class PublicFetcher:
+    """Bound all public requests, response sizes, redirects, and allowed host scope."""
+    def __init__(self, allowed_hosts, max_requests=100, transport='dns_pinned'):
+        self.allowed_hosts = set(allowed_hosts)
+        self.remaining = max_requests
+        if transport not in ('dns_pinned','environment_proxy'):
+            raise ValueError('Unknown public HTTP transport.')
+        self.transport=transport
+
+    def get(self, url):
+        requested = clean_url(url)
+        current = requested
+        chain = []
+        for _ in range(6):
+            if urlsplit(current).hostname not in self.allowed_hosts:
+                return {'requested_url':requested,'url':current,'status':None,'error':'redirect_outside_allowed_hosts','chain':chain}, None
+            if self.remaining <= 0:
+                return {'requested_url':requested,'url':current,'status':None,'error':'request_budget_exhausted','chain':chain}, None
+            self.remaining -= 1
+            try:
+                _,pinned_ip=validate_url_strict(current)
+                if not is_safe_ip(pinned_ip):
+                    raise URLSafetyError('Public audits require a public target.')
+                # The proxy comes only from the local operator environment, never a page or API parameter.
+                # Some managed desktops use a loopback egress proxy. Target validation remains mandatory
+                # for every hop, but remote proxy DNS cannot be pinned by the local Python resolver.
+                if self.transport=='environment_proxy':
+                    if not requests.utils.get_environ_proxies(current):
+                        raise ValueError('Configured environment proxy is unavailable.')
+                    connection=requests.Session()
+                else:
+                    connection=safe_requests_session(current)
+                with connection as session:
+                    response = session.get(current, headers={'User-Agent':USER_AGENT}, timeout=25, allow_redirects=False, stream=True)
+                    with response:
+                        status = response.status_code
+                        location = response.headers.get('Location')
+                        item = {'requested_url':current,'status':status,
+                                'location':clean_url(urljoin(current, location)) if location else None}
+                        content_type = response.headers.get('Content-Type','')
+                        chunks, size = [], 0
+                        for chunk in response.iter_content(65536):
+                            size += len(chunk)
+                            if size > MAX_BODY:
+                                raise ValueError('body_too_large')
+                            chunks.append(chunk)
+                        body = b''.join(chunks)
+                chain.append(item)
+                if status in (301,302,303,307,308) and location:
+                    current = clean_url(urljoin(current, location))
+                    continue
+                # Preserve first-hop status, while final HTML is available separately.
+                first = chain[0]
+                return {'requested_url':requested,'url':current,'status':first['status'],'final_status':status,
+                        'location':first['location'],'content_type':content_type,'chain':chain}, body
+            except Exception as exc:
+                # Never serialize exception text, proxy configuration, request headers or URL credentials.
+                reason = 'url_policy_or_proxy' if isinstance(exc, URLSafetyError) else 'request_or_body_failed'
+                return {'requested_url':requested,'url':current,'status':None,'error':reason,'chain':chain}, None
+        return {'requested_url':requested,'url':current,'status':None,'error':'redirect_limit','chain':chain}, None
+
+
+def snapshot_offline(config_path, manifest_path, output):
+    config, website, allowed = project_config(config_path)
+    manifest_path = Path(manifest_path).resolve()
+    manifest = read_json(manifest_path)
+    pages, resources, skipped = [], [], []
+    output = new_output(output)
+    (output/'raw').mkdir()
+    records=manifest.get('rows')
+    if records is None and manifest.get('kind')=='technical_snapshot':
+        records=manifest.get('pages',[])+manifest.get('resources',[])
+    if records is None:
+        raise ValueError('Manifest needs response rows or a supported technical snapshot.')
+    for index,record in enumerate(records):
+        try:url = clean_url(record.get('requested_url',record['url']))
+        except ValueError:
+            skipped.append({'record_index':index,'reason':'invalid_url_record'});continue
+        if urlsplit(url).hostname not in allowed:
+            continue
+        file = record.get('body_file')
+        body = None
+        if file:
+            path = (manifest_path.parent/file).resolve()
+            if not path.is_relative_to(manifest_path.parent):
+                raise ValueError('Input body_file escapes its manifest directory.')
+            if path.stat().st_size > MAX_BODY:
+                raise ValueError('Input response exceeds body size limit.')
+            body = path.read_bytes()
+        normalized = {'requested_url':url,'url':clean_url(record['url']),'status':record.get('status'),
+                      'final_status':record.get('final_status'), 'chain':record.get('chain'),
+                      'location':clean_url(urljoin(url, record['location'])) if record.get('location') else None,
+                      'content_type':record.get('content_type'), 'error':'request_failed' if record.get('request_failed') else None}
+        key = url_key(url)
+        if body is not None:
+            target = 'raw/'+key+'.txt'
+            (output/target).write_bytes(body)
+            normalized['body_file'] = target
+        if urlsplit(url).path.endswith(('.xml','robots.txt')):
+            resources.append(resource(normalized, body))
+        else:
+            pages.append(extract_page(normalized, body))
+    return finish_snapshot(config, website, pages, resources, output, 'offline',
+                           {'manifest':str(manifest_path),'collected_at':manifest.get('collected_at',manifest.get('created_at')),
+                            'skipped':skipped,
+                            'manifest_sha256':sha(manifest_path.read_bytes())})
+
+
+def resource(record, body):
+    out = dict(record)
+    if body is None:
+        return out
+    out['body_sha256'] = sha(body)
+    if urlsplit(record['requested_url']).path.endswith('robots.txt'):
+        out['kind'] = 'robots'
+        text = body.decode('utf-8', errors='replace')
+        out['sitemaps'] = re.findall(r'^\s*Sitemap\s*:\s*(\S+)\s*$', text, re.I|re.M)
+    else:
+        out['kind'] = 'sitemap'
+        if record.get('status') == 200 or record.get('final_status') == 200:
+            try:
+                kind, urls = xml_urls(body)
+                out.update(sitemap_kind=kind, urls=urls, url_count=len(urls))
+            except Exception:
+                out['xml_error'] = True
+    return out
+
+
+def snapshot_live(config_path, output, limit=25, only_url=None):
+    if not 1 <= limit <= 200:
+        raise ValueError('Page limit must be 1..200.')
+    config, website, allowed = project_config(config_path)
+    output = new_output(output)
+    (output/'raw').mkdir()
+    transport=config.get('seo_toolkit',{}).get('network_transport','dns_pinned')
+    fetch = PublicFetcher(allowed, 3*limit+30, transport)
+    origin = urlunsplit((*urlsplit(website)[:2], '', '', ''))
+    resources, pages, skipped = [], [], []
+
+    def get(url):
+        record, body = fetch.get(url)
+        if body is not None:
+            record['body_file'] = 'raw/'+url_key(record['requested_url'])+'.txt'
+            (output/record['body_file']).write_bytes(body)
+        return record, body
+
+    robots, robots_body = get(origin+'/robots.txt')
+    resources.append(resource(robots, robots_body))
+    robots_text = robots_body.decode('utf-8',errors='replace') if robots_body and robots.get('final_status')==200 else ''
+    if robots.get('status') is None or (robots.get('final_status') or 0)>=500 or robots.get('final_status') in (401,403,429):
+        return finish_snapshot(config, website, pages, resources, output, 'live',
+                               {'skipped':[{'url':website,'reason':'robots_unavailable'}], 'complete':False,
+                                'network_transport':transport})
+    seeds = [only_url] if only_url else [website]+[urljoin(website, x) for x in config.get('seo_toolkit',{}).get('seed_paths',[])]
+    maps = resources[0].get('sitemaps',[]) or [origin+'/sitemap.xml']
+    seen_maps = set()
+    if only_url:
+        maps=[]
+    while maps and len(seen_maps)<8:
+        url=clean_url(maps.pop(0))
+        if url in seen_maps or urlsplit(url).hostname not in allowed:
+            continue
+        seen_maps.add(url)
+        rec, body=get(url)
+        item=resource(rec,body);resources.append(item)
+        if item.get('sitemap_kind')=='sitemapindex':
+            maps.extend(item.get('urls',[])[:8])
+        elif item.get('sitemap_kind')=='urlset':
+            seeds.extend(item.get('urls',[])[:limit])
+    if not only_url:
+        host=urlsplit(website).hostname.removeprefix('www.')
+        seeds += ['http://'+host+'/', 'http://www.'+host+'/', 'https://www.'+host+'/']
+    queue=list(dict.fromkeys(clean_url(u) for u in seeds))
+    seen=set()
+    while queue and len(pages)<limit:
+        url=queue.pop(0)
+        if url in seen:
+            continue
+        seen.add(url)
+        if urlsplit(url).hostname not in allowed:
+            skipped.append({'url':url,'reason':'outside_allowed_hosts'});continue
+        if urlsplit(url).path.startswith('/tilda/'):
+            skipped.append({'url':url,'reason':'virtual_event_url'});continue
+        if not robots_allowed(robots_text,url):
+            skipped.append({'url':url,'reason':'robots_disallow'});continue
+        rec, body=get(url)
+        page=extract_page(rec,body);pages.append(page)
+        if not only_url and page.get('html_available') and (page.get('status') or 0)==200:
+            for link in page.get('links',[]):
+                if urlsplit(link['href']).hostname in allowed and link['href'] not in seen:
+                    queue.append(link['href'])
+    return finish_snapshot(config,website,pages,resources,output,'live',
+                           {'skipped':skipped,'page_limit':limit,'complete':not queue,'remaining_queue':len(set(queue)-seen),
+                            'network_transport':transport,
+                            'dns_pinning':'local resolver' if transport=='dns_pinned' else 'proxy resolves target; local target/hop validation retained'})
+
+
+def findings(pages, resources, website):
+    result=[]
+
+    def add(check, page, severity, observation, action, acceptance, status='confirmed'):
+        url=page['requested_url']
+        result.append({'id':check+':'+url_key(url),'check':check,'url':url,'severity':severity,
+                       'evidence_status':status,'observation':observation,'action':action,'acceptance':acceptance,
+                       'evidence_file':page.get('body_file'),'evidence_sha256':page.get('body_sha256')})
+
+    by_url={p['requested_url']:p for p in pages}
+    for page in pages:
+        status=page.get('status')
+        if status is None:
+            add('fetch_unknown',page,'info','Ответ не получен; доступность страницы не установлена.',
+                'Повторить проверку соединения и политики доступа.','Получен фактический HTTP-ответ.','unknown')
+            continue
+        if status>=400:
+            add('http_error',page,'high',f'URL вернул HTTP {status}.','Проверить назначение URL и входящие ссылки.',
+                'Для нужной страницы 200; для удалённой корректный 404/410 и исправленные ссылки.')
+            continue
+        if status in (301,302,303,307,308):
+            if (page.get('final_status') or 0)>=400:
+                add('redirect_target_error',page,'high',f"Редирект заканчивается HTTP {page['final_status']}.",
+                    'Исправить конечный URL или страницу назначения.','Редирект заканчивается релевантным URL с HTTP 200.')
+            if status in (302,303,307):
+                add('temporary_redirect',page,'medium',f'Временный редирект HTTP {status}.',
+                    'Уточнить, постоянный ли это переезд.','Для постоянного переезда релевантный 301/308, без цепочки.','hypothesis')
+            continue
+        if status!=200:
+            continue
+        primary_host=urlsplit(website).hostname
+        current_host=urlsplit(page['requested_url']).hostname
+        if current_host!=primary_host and current_host.removeprefix('www.')==primary_host.removeprefix('www.'):
+            add('www_mirror_200',page,'high','Неосновной www-вариант отдаёт самостоятельный 200.',
+                'Согласовать постоянный редирект www/без www с выбранным доменом.',
+                'Неосновной домен даёт 301/308 к основному с сохранением пути; конечная страница - 200.')
+        if urlsplit(page['requested_url']).scheme=='http' and urlsplit(website).scheme=='https':
+            add('http_mirror_200',page,'high','HTTP-вариант отдаёт 200 при выбранном HTTPS-домене.',
+                'Настроить постоянный редирект к HTTPS с сохранением пути.','Неосновной URL даёт 301/308, конечный HTTPS URL - 200.')
+        if not page.get('html_available'):
+            continue
+        if not page.get('title'):
+            add('title_missing',page,'high','В HTML отсутствует title.','Добавить title по назначению страницы.','В HTML один осмысленный title.')
+        if len(page.get('h1',[]))!=1:
+            add('h1_review',page,'medium',f"Найдено H1: {len(page.get('h1',[]))}.",
+                'Проверить основную тему и видимую иерархию заголовков.','Заголовки согласованы с содержанием и интентом.','hypothesis')
+        if not page.get('h2'):
+            add('headings_review',page,'medium','В исходном HTML нет H2.',
+                'Проверить, нужны ли разделы условий, цены и предложения.','Читаемая иерархия; объём текста определяется задачей страницы.','hypothesis')
+        if not page.get('html_lang'):
+            add('lang_missing',page,'low','Атрибут html lang отсутствует.','Указать язык видимого содержания.','Корректный html lang; отсутствие не подменяется en.')
+        if not page.get('viewport'):
+            add('viewport_missing',page,'medium','Viewport meta не найден.','Проверить адаптацию и viewport.','Проверены реальные мобильные размеры; декларация viewport соответствует вёрстке.')
+        canonical=page.get('canonical_absolute')
+        if not canonical:
+            add('canonical_missing',page,'medium','Canonical в HTML не найден.','Определить основной адрес этой страницы.',
+                'Canonical соответствует выбранной версии либо документирована причина отсутствия.','hypothesis')
+        else:
+            try:
+                canonical_parts=urlsplit(canonical)
+                if canonical_parts.scheme=='http' and urlsplit(website).scheme=='https':
+                    add('canonical_http',page,'high','Canonical указывает на HTTP при выбранном HTTPS.',
+                        'После настройки зеркала обновить canonical и перепубликовать страницы.','На конечной странице canonical указывает на основной HTTPS-адрес.')
+                elif clean_url(canonical).rstrip('/')!=clean_url(page['url']).rstrip('/'):
+                    add('canonical_review',page,'medium','Canonical отличается от текущего URL.',
+                        'Проверить, не является ли это намеренным объединением дублей.','Релевантный канонический URL, подтверждённый содержанием.','hypothesis')
+            except ValueError:
+                add('canonical_invalid',page,'high','Canonical не является корректным HTTP(S) адресом.',
+                    'Исправить canonical.','Валидный адрес выбранной страницы.')
+        if page.get('schema_json_errors'):
+            add('schema_json_invalid',page,'medium','В JSON-LD есть синтаксически некорректный JSON.',
+                'Исправить синтаксис и отдельно проверить соответствие Schema.org.','JSON разбирается; значения совпадают с видимыми фактами.')
+        for link in page.get('links',[]):
+            target=by_url.get(link['href'])
+            if target and (target.get('final_status') or target.get('status')) in (404,410):
+                # Stable per source+target; multiple links to the same target are one finding.
+                add('broken_link_'+url_key(link['href']),page,'high',f"Ссылка ведёт на {target['status']}: {link['href']}",
+                    'Исправить адрес в шаблоне или содержании.','Ссылка ведёт к нужной странице с 200 без ошибочного вложенного пути.')
+    for item in resources:
+        if item.get('xml_error'):
+            add('sitemap_invalid',item,'high','Sitemap не разобран как безопасный XML.',
+                'Проверить XML и ответ сервера.','Валидный sitemapindex/urlset без HTML ошибки.')
+        for value in item.get('urls',[]):
+            if value.startswith('http://') and website.startswith('https://'):
+                add('sitemap_http',item,'medium','В карте есть HTTP-адрес при выбранном HTTPS.',
+                    'Согласовать Sitemap с окончательным зеркалом.','Только индексируемые окончательные URL выбранного зеркала.')
+                break
+    return list({x['id']:x for x in result}.values())
+
+
+def md_escape(value):
+    return str(value if value is not None else 'не измерено').replace('|','\\|').replace('\n',' ')
+
+
+def audit_markdown(data):
+    project=data['project']
+    lines=[f"# SEO-проверка: {project['website']}",'',f"Источник: {data['mode']}; создано {data['created_at']}.",
+           f"Время исходных наблюдений: {data.get('source',{}).get('collected_at',data['created_at'])}.",'',
+           'Факты HTTP/HTML отделены от гипотез. Позиции Яндекса, продажи и полевые Web Vitals этим обходом не измерялись.','',
+           f"Страниц/ответов: {len(data['pages'])}; ресурсов robots/XML: {len(data['resources'])}; замечаний: {len(data['findings'])}.",'',
+           '## HTTP и основные адреса','', '| Запрошенный URL | HTTP первого ответа | Редирект | Canonical |',
+           '| --- | --- | --- | --- |']
+    for page in data['pages']:
+        lines.append('| '+' | '.join(md_escape(page.get(k)) for k in ('requested_url','status','location','canonical'))+' |')
+    lines += ['','## Задачи и приёмка','']
+    for item in data['findings']:
+        lines += [f"### {item['check']} / {item['severity']} / {item['evidence_status']}",
+                  '',item['url'],'',item['observation'],'',item['action'],'', 'Приёмка: '+item['acceptance'],
+                  '', 'Доказательство: '+str(item.get('evidence_file') or 'статус запроса')+'.','']
+    if not data['pages']:
+        lines += ['Страницы не получены. Это не успешная проверка и не отсутствие ошибок сайта. Причина указана в покрытии и ресурсах.','']
+    elif not data['findings']:
+        lines += ['В выполненных проверках замечания не обнаружены; это не полный SEO-аудит.','']
+    lines += ['## Ограничения покрытия','',json.dumps(data['source'],ensure_ascii=False),
+              '', 'Отсутствующая или не проверенная страница не объявляется исправленной. Нет численного «рейтинга Яндекса».','']
+    return '\n'.join(lines)
+
+
+def finish_snapshot(config,website,pages,resources,output,mode,source):
+    data={'schema_version':SCHEMA_VERSION,'kind':'technical_snapshot','created_at':now(),'mode':mode,
+          'execution_status':'observed' if any(p.get('status') is not None for p in pages) else 'no_pages_observed',
+          'project':{'id':config.get('project'),'website':website,'region':config.get('region'),'platform':config.get('platform')},
+          'source':source,'pages':pages,'resources':resources,'findings':findings(pages,resources,website)}
+    write_json(output/'snapshot.json',data)
+    (output/'REPORT.md').write_text(audit_markdown(data),encoding='utf-8')
+    with (output/'actions.csv').open('w',encoding='utf-8-sig',newline='') as stream:
+        fields=['id','check','url','severity','evidence_status','observation','action','acceptance','evidence_file']
+        writer=csv.DictWriter(stream,fieldnames=fields,extrasaction='ignore',delimiter=';');writer.writeheader();writer.writerows(data['findings'])
+    write_json(output/'manifest.json',{'tool':'seo-yandex','schema_version':SCHEMA_VERSION,'created_at':data['created_at'],
+                                     'website':website,'mode':mode,'source':source,'files':['snapshot.json','REPORT.md','actions.csv'],
+                                     'contains_credentials':False})
+    return data
+
+
+def compare_snapshots(before,after):
+    """An unvisited/failed page never resolves an earlier finding."""
+    if before.get('schema_version')!=SCHEMA_VERSION or after.get('schema_version')!=SCHEMA_VERSION:
+        raise ValueError('Diff requires two seo-yandex technical snapshots of the same schema.')
+    if before['project']['website']!=after['project']['website']:
+        raise ValueError('Snapshots belong to different websites.')
+    old={x['id']:x for x in before['findings']}
+    new={x['id']:x for x in after['findings']}
+    observed={x['requested_url']:x for x in after['pages']+after['resources']}
+    state={'new':[],'persistent':[],'resolved':[],'not_rechecked':[]}
+    for key,item in old.items():
+        if key in new:
+            state['persistent'].append(item);continue
+        page=observed.get(item['url'])
+        html_check=item['check'] not in ('http_error','http_mirror_200','temporary_redirect','fetch_unknown','sitemap_invalid','sitemap_http')
+        if not page or page.get('status') is None or (html_check and (page.get('status')!=200 or not page.get('html_available'))):
+            state['not_rechecked'].append(item)
+        elif item['check'].startswith('broken_link_'):
+            # If the original link still exists, its target must actually have been checked.
+            targets={l['href'] for l in page.get('links',[]) if 'broken_link_'+url_key(l['href'])==item['check']}
+            if targets and any(t not in observed or observed[t].get('status') is None for t in targets):
+                state['not_rechecked'].append(item)
+            else:
+                state['resolved'].append(item)
+        else:
+            state['resolved'].append(item)
+    state['new']=[item for key,item in new.items() if key not in old]
+    return {'schema_version':SCHEMA_VERSION,'kind':'technical_diff','website':before['project']['website'],
+            'created_at':now(),'before_date':before['created_at'],'after_date':after['created_at'],
+            'counts':{k:len(v) for k,v in state.items()},'findings':state,
+            'limitation':'Resolved means the earlier observation no longer holds; a redirect/removal is not proof of business acceptance.'}
