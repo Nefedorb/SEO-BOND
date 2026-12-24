@@ -1,4 +1,4 @@
-"""Offline adapter for existing SEO Content Lab Wordstat exports; no credentials."""
+"""Offline adapter for existing Content Lab Wordstat exports; no credentials."""
 from datetime import datetime
 from pathlib import Path
 
@@ -6,7 +6,7 @@ from pathlib import Path
 def existing_client():
     # Source and installed skill have different depths. Inspect file presence only.
     for parent in Path(__file__).resolve().parents:
-        lab=parent/'seo-content-lab'
+        lab=parent/'content-lab'
         client=lab/'scripts/wordstat.py'
         research=lab/'scripts/yandex_research.py'
         if client.is_file() and research.is_file():

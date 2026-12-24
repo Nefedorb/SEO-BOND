@@ -190,7 +190,7 @@ def test_offline_cli_commands_and_partial_exit_status(tmp_path,monkeypatch,capsy
 
 def test_client_discovery_works_from_installed_layout_without_reading_secrets(tmp_path,monkeypatch):
     import seo_wordstat
-    lab=tmp_path/'seo-content-lab/scripts';lab.mkdir(parents=True)
+    lab=tmp_path/'content-lab/scripts';lab.mkdir(parents=True)
     (lab/'wordstat.py').touch();(lab/'yandex_research.py').touch()
     monkeypatch.setattr(seo_wordstat,'__file__',str(tmp_path/'.agents/skills/seo-yandex/scripts/seo_wordstat.py'))
     result=seo_wordstat.existing_client()

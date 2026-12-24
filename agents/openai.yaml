@@ -1,4 +1,4 @@
 interface:
-  display_name: "SEO для Яндекса"
+  display_name: "SEO лаборатория"
   short_description: "SEO-аудит, E-E-A-T, репутация и проверка обещаний"
   default_prompt: "Используй $seo-yandex для SEO-аудита сайта в Яндексе, проверки доверия, репутации и обещаний на основе доказательств."

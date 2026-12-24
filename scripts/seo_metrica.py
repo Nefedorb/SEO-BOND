@@ -101,7 +101,7 @@ def reporting(token,counter,date1,date2,dimensions='',filters=None,metrics=None)
     return payload,params
 
 
-def export_metrica(config_path,output,date1,date2,goal_ids=None,goal_breakdown='source'):
+def export_metrica(config_path,output,date1,date2,goal_ids=None,goal_breakdown='source',goal_scope='human'):
     selected=list(dict.fromkeys(str(g) for g in (goal_ids or [])))
     if any(not g.isdigit() or int(g)<=0 for g in selected):
         raise ValueError('Goal IDs must be positive integers.')
@@ -149,8 +149,12 @@ def export_metrica(config_path,output,date1,date2,goal_ids=None,goal_breakdown='
         raise ValueError('Selected goals could not be verified for this counter; statistics were not requested.')
     manifest['selected_goal_ids']=selected
     manifest['goal_breakdown']=goal_breakdown if selected else None
+    manifest['goal_scope']=goal_scope if selected else None
     human="ym:s:isRobot=='No'"
     organic=human+" AND ym:s:lastTrafficSource=='organic'"
+    goal_filters={'human':human,'organic':organic,'yandex':organic+" AND ym:s:lastSearchEngine=='yandex'"}
+    if goal_scope not in goal_filters:
+        raise ValueError('Неизвестный сегмент целей Метрики.')
     plan=[('human_totals','',human),('organic_totals','',organic),
           ('human_months','ym:s:datePeriodmonth',human),('organic_months','ym:s:datePeriodmonth',organic),
           ('human_sources','ym:s:lastTrafficSource',human),
@@ -175,7 +179,7 @@ def export_metrica(config_path,output,date1,date2,goal_ids=None,goal_breakdown='
                 metrics=['ym:s:visits']+[m for goal in selected[offset:offset+6] for m in
                     (f'ym:s:goal{goal}visits',f'ym:s:goal{goal}reaches',f'ym:s:goal{goal}conversionRate')]
                 name='selected_goals_'+goal_breakdown+'_'+str(offset//6+1)
-                payload,params=reporting(token,counter,date1,date2,dimensions_by_kind[goal_breakdown],human,metrics)
+                payload,params=reporting(token,counter,date1,date2,dimensions_by_kind[goal_breakdown],goal_filters[goal_scope],metrics)
                 save(name,payload,params)
                 if stop_if_needed(name,payload):break
     return summarize_metrica(out,out/'summary',allow_child_output=True)
@@ -239,7 +243,8 @@ def summarize_metrica(directory,output,allow_child_output=False):
                     'goal_id':goal,'sessions':mapped.get('ym:s:visits'),
                     'goal_visits':mapped.get(metric),'goal_reaches':mapped.get(f'ym:s:goal{goal}reaches'),
                     'conversion_percent':mapped.get(f'ym:s:goal{goal}conversionRate')})
-        breakdowns.append({'file':name+'.json','quality':report_quality(data),'rows':rows})
+        breakdowns.append({'file':name+'.json','quality':report_quality(data),'rows':rows,
+                           'scope':manifest.get('goal_scope') or 'human'})
     result={'schema_version':'seo-yandex/1','kind':'metrica_summary','created_at':now(),
             'counter_id':counter.get('id') or next(iter(ids),None),'site':counter.get('site',manifest.get('website')),
             'timezone':counter.get('time_zone_name',manifest.get('timezone')),

@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 SCHEMA_VERSION = 'seo-yandex/1'
-TOOL_VERSION = '0.3.0'
+TOOL_VERSION = '0.4.0'
 
 
 def doctor():
@@ -29,6 +29,7 @@ def doctor():
                             'reputation_review_import':True,'automatic_reputation_search':False,
                             'expert_interview_notes':True,'eeat_ranking_score':False,
                             'live_site_writes':False,'metrica_settings_writes':False,
+                            'yandex_index_directives':True,'webmaster_visibility_import':True,'growth_review':True,
                             'browser_rendering':'use available browser tools; not provided by this CLI'}}
 
 
@@ -54,6 +55,15 @@ def main(argv=None):
     export.add_argument('--project',required=True);export.add_argument('--date-from',required=True);export.add_argument('--date-to',required=True);export.add_argument('--output',required=True)
     export.add_argument('--goal-ids',nargs='+',type=int,help='Verified goal IDs for an additional breakdown; does not change account goals.')
     export.add_argument('--goal-breakdown',choices=['source','landing','month'],default='source')
+    export.add_argument('--goal-scope',choices=['human','organic','yandex'],default='human')
+    visibility=commands.add_parser('visibility',help='Import an extended Yandex Webmaster URL/query CSV offline.')
+    for flag in ('project','input','output','date-from','date-to','region'):
+        visibility.add_argument('--'+flag,required=True)
+    growth=commands.add_parser('growth',help='Compare local visibility and technical evidence for target URLs.')
+    growth.add_argument('--project',required=True)
+    growth.add_argument('--output',required=True)
+    for flag in ('current','before','audit','index','leads'):
+        growth.add_argument('--'+flag)
     snapshot=commands.add_parser('wordstat-snapshot',help='Import response.json and metadata.json from existing Wordstat client; no API calls.')
     snapshot.add_argument('--input-directory',required=True);snapshot.add_argument('--output',required=True)
     wordstat=commands.add_parser('wordstat-import',help='Import measured CSV with explicit region/period/device metadata.')
@@ -107,10 +117,16 @@ def main(argv=None):
                     'human':data['human'],'organic_including_maps':data['organic_including_maps'],
                     'execution_status':data['execution_status']}
         elif args.command=='metrica-export':
-            data=export_metrica(args.project,args.output,args.date_from,args.date_to,args.goal_ids,args.goal_breakdown)
+            data=export_metrica(args.project,args.output,args.date_from,args.date_to,args.goal_ids,args.goal_breakdown,args.goal_scope)
             result={'output':str(Path(args.output).resolve()),'counter_id':data['counter_id'],
                     'human':data['human'],'organic_including_maps':data['organic_including_maps'],
                     'execution_status':data['execution_status'],'stop_reason':data['stop_reason']}
+        elif args.command=='visibility':
+            from seo_visibility import import_visibility
+            result=import_visibility(args.project,args.input,args.output,args.date_from,args.date_to,args.region)
+        elif args.command=='growth':
+            from seo_visibility import growth
+            result=growth(args.project,args.output,args.current,args.before,args.audit,args.index,args.leads)
         elif args.command=='metrica-compare':
             from seo_compare import compare_metrica
             data=compare_metrica(args.before,args.after,args.output)

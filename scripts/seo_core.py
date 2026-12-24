@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import re
 import sys
+from uuid import uuid4
 from urllib.parse import urldefrag, urljoin, urlsplit, urlunsplit
 
 VENDOR = Path(__file__).resolve().parents[1] / 'vendor' / 'claude_seo'
@@ -23,6 +24,32 @@ import requests
 SCHEMA_VERSION = 'seo-yandex/1'
 MAX_BODY = 8 * 1024 * 1024
 USER_AGENT = 'CodexSEOYandex/0.1 (read-only site audit)'
+INDEX_CHECKS = {'noindex': 'index_directive', 'yandex_crawl_blocked': 'yandex_crawl'}
+
+
+def index_directive(value):
+    return bool({'none', 'noindex'} & set(re.split(r'[,\s]+', value.lower().strip())))
+
+
+def header_noindex(values):
+    for value in values:
+        agent = ''
+        for directive in value.split(','):
+            directive = directive.strip()
+            scoped = re.fullmatch(r'([\w-]+):\s*(.*)', directive)
+            if scoped and scoped[1].lower() not in ('unavailable_after', 'max-snippet', 'max-image-preview', 'max-video-preview'):
+                agent, directive = scoped[1].lower(), scoped[2]
+            if agent in ('', 'yandex', 'yandexbot') and index_directive(directive):
+                return True
+    return False
+
+
+def index_expectation(config, url):
+    policy = config.get('seo_toolkit', {})
+    entries = policy.get('target_pages', {})
+    entry = entries.get(url, entries.get(urlsplit(url).path, {}))
+    expected = entry.get('index', 'unknown')
+    return expected if expected in ('yes', 'no') else 'unknown'
 
 
 def now():
@@ -134,6 +161,12 @@ def xml_urls(body):
 def extract_page(record, body):
     page = {key: record.get(key) for key in ('requested_url', 'url', 'status', 'final_status', 'location', 'chain', 'content_type', 'error', 'body_file')}
     page['key'] = url_key(page['requested_url'])
+    headers = record.get('x_robots_tag')
+    if isinstance(headers, str):
+        headers = [headers] if headers else []
+    if not isinstance(headers, list) or not all(isinstance(value, str) for value in headers):
+        headers = None
+    page.update(x_robots_tag=headers, index_directive='unknown', yandex_crawl=record.get('yandex_crawl', 'unknown'))
     if body is None:
         page['html_available'] = False
         return page
@@ -141,6 +174,7 @@ def extract_page(record, body):
     is_html = 'html' in str(page.get('content_type', '')).lower() or body.lstrip().lower().startswith((b'<!doctype html', b'<html'))
     page['html_available'] = is_html
     if not is_html:
+        page['index_directive'] = ('blocked' if header_noindex(headers) else 'clear') if headers is not None and record.get('content_type') else 'unknown'
         return page
     declared = re.search(r'charset\s*=\s*[\"\']?([A-Za-z0-9_-]+)', str(page.get('content_type','')), re.I)
     if not declared:
@@ -153,6 +187,11 @@ def extract_page(record, body):
     # or visible headings. BeautifulSoup may parse nested markup there, so remove inert content.
     for node in soup.find_all(['textarea','template']):
         node.decompose()
+    tags = soup.head.find_all('meta') if soup.head else []
+    index_meta = [{'name': tag['name'].lower(), 'content': tag.get('content', '')} for tag in tags
+                  if str(tag.get('name', '')).lower() in ('robots', 'yandex', 'yandexbot')]
+    blocked = any(index_directive(tag['content']) for tag in index_meta) or header_noindex(headers or [])
+    page.update(index_meta=index_meta, index_directive='blocked' if blocked else 'clear' if headers is not None else 'unknown')
     parsed = parse_html(str(soup), page['url'])
     schema_errors = []
     for index, node in enumerate(soup.find_all('script', type='application/ld+json')):
@@ -217,6 +256,9 @@ class PublicFetcher:
                         item = {'requested_url':current,'status':status,
                                 'location':clean_url(urljoin(current, location)) if location else None}
                         content_type = response.headers.get('Content-Type','')
+                        header_fields = getattr(getattr(response, 'raw', None), 'headers', None)
+                        x_robots = header_fields.getlist('X-Robots-Tag') if hasattr(header_fields, 'getlist') else [
+                            response.headers['X-Robots-Tag']] if 'X-Robots-Tag' in response.headers else []
                         chunks, size = [], 0
                         for chunk in response.iter_content(65536):
                             size += len(chunk)
@@ -231,7 +273,7 @@ class PublicFetcher:
                 # Preserve first-hop status, while final HTML is available separately.
                 first = chain[0]
                 return {'requested_url':requested,'url':current,'status':first['status'],'final_status':status,
-                        'location':first['location'],'content_type':content_type,'chain':chain}, body
+                        'location':first['location'],'content_type':content_type,'chain':chain,'x_robots_tag':x_robots}, body
             except Exception as exc:
                 # Never serialize exception text, proxy configuration, request headers or URL credentials.
                 reason = 'url_policy_or_proxy' if isinstance(exc, URLSafetyError) else 'request_or_body_failed'
@@ -270,6 +312,7 @@ def snapshot_offline(config_path, manifest_path, output):
                       'final_status':record.get('final_status'), 'chain':record.get('chain'),
                       'location':clean_url(urljoin(url, record['location'])) if record.get('location') else None,
                       'content_type':record.get('content_type'), 'error':'request_failed' if record.get('request_failed') else None}
+        normalized['x_robots_tag'] = record.get('x_robots_tag')
         key = url_key(url)
         if body is not None:
             target = 'raw/'+key+'.txt'
@@ -279,6 +322,9 @@ def snapshot_offline(config_path, manifest_path, output):
             resources.append(resource(normalized, body))
         else:
             pages.append(extract_page(normalized, body))
+    for item in resources:
+        if item.get('kind') == 'robots' and item.get('body_file'):
+            apply_robots(pages, item, (output/item['body_file']).read_bytes())
     return finish_snapshot(config, website, pages, resources, output, 'offline',
                            {'manifest':str(manifest_path),'collected_at':manifest.get('collected_at',manifest.get('created_at')),
                             'skipped':skipped,
@@ -303,6 +349,21 @@ def resource(record, body):
             except Exception:
                 out['xml_error'] = True
     return out
+
+
+def apply_robots(pages, record, body):
+    origin = urlsplit(record['requested_url'])[:2]
+    status = record.get('final_status') or record.get('status')
+    if status == 200 and body is not None:
+        robots = body.decode('utf-8-sig', errors='replace')
+    elif status in (404, 410):
+        robots = ''
+    else:
+        return
+    for page in pages:
+        if urlsplit(page['requested_url'])[:2] == origin:
+            page['yandex_crawl'] = 'clear' if robots_allowed(robots, page['requested_url'], 'YandexBot') else 'blocked'
+            page['robots_source'] = record['requested_url']
 
 
 def snapshot_live(config_path, output, limit=25, only_url=None):
@@ -361,15 +422,30 @@ def snapshot_live(config_path, output, limit=25, only_url=None):
         if urlsplit(url).path.startswith('/tilda/'):
             skipped.append({'url':url,'reason':'virtual_event_url'});continue
         if not robots_allowed(robots_text,url):
-            skipped.append({'url':url,'reason':'robots_disallow'});continue
+            skipped.append({'url':url,'reason':'robots_disallow'})
+            pages.append(extract_page({'requested_url':url,'url':url,'error':'robots_disallow'},None))
+            continue
         rec, body=get(url)
         page=extract_page(rec,body);pages.append(page)
+        if (rec.get('final_status') or rec.get('status')) == 429:
+            skipped.append({'url':url,'reason':'rate_limited'})
+            break
         if not only_url and page.get('html_available') and (page.get('status') or 0)==200:
             for link in page.get('links',[]):
                 if urlsplit(link['href']).hostname in allowed and link['href'] not in seen:
                     queue.append(link['href'])
+    apply_robots(pages, robots, robots_body)
+    soft404 = None
+    if not only_url and not any(item['reason']=='rate_limited' for item in skipped):
+        probe = origin + '/seo-check-missing-' + uuid4().hex
+        if robots_allowed(robots_text,probe) and fetch.remaining:
+            response, _ = get(probe)
+            soft404 = {key:response.get(key) for key in ('requested_url','url','status','final_status','body_file')}
     return finish_snapshot(config,website,pages,resources,output,'live',
-                           {'skipped':skipped,'page_limit':limit,'complete':not queue,'remaining_queue':len(set(queue)-seen),
+                           {'skipped':skipped,'page_limit':limit,
+                            'complete':not queue and not any(item['reason']=='rate_limited' for item in skipped),
+                            'remaining_queue':len(set(queue)-seen),
+                            'soft404_probe':soft404,
                             'network_transport':transport,
                             'dns_pinning':'local resolver' if transport=='dns_pinned' else 'proxy resolves target; local target/hop validation retained'})
 
@@ -386,7 +462,21 @@ def findings(pages, resources, website):
     by_url={p['requested_url']:p for p in pages}
     for page in pages:
         status=page.get('status')
+        expected = page.get('index_expected', 'unknown')
+        if expected != 'no':
+            priority = 'high' if expected == 'yes' else 'medium'
+            certainty = 'confirmed' if expected == 'yes' else 'hypothesis'
+            if page.get('yandex_crawl') == 'blocked':
+                add('yandex_crawl_blocked',page,priority,'robots.txt закрывает этот путь для YandexBot.',
+                    'Уточнить назначение URL. Для целевой страницы разрешить обход.',
+                    'Свежий robots.txt разрешает обход URL для YandexBot.',certainty)
+            if (page.get('final_status') or status) == 200 and page.get('index_directive') == 'blocked':
+                add('noindex',page,priority,'В конечном ответе обнаружена директива noindex или none для Яндекса.',
+                    'Уточнить назначение URL. Для продвигаемого адреса снять запрет в HTML или заголовке.',
+                    'Свежий прямой ответ HTTP 200 по целевому URL без запрещающей директивы в HTML и HTTP.',certainty)
         if status is None:
+            if page.get('error') == 'robots_disallow':
+                continue
             add('fetch_unknown',page,'info','Ответ не получен; доступность страницы не установлена.',
                 'Повторить проверку соединения и политики доступа.','Получен фактический HTTP-ответ.','unknown')
             continue
@@ -493,10 +583,20 @@ def audit_markdown(data):
 
 
 def finish_snapshot(config,website,pages,resources,output,mode,source):
+    for page in pages:
+        page['index_expected'] = index_expectation(config, page['requested_url'])
     data={'schema_version':SCHEMA_VERSION,'kind':'technical_snapshot','created_at':now(),'mode':mode,
-          'execution_status':'observed' if any(p.get('status') is not None for p in pages) else 'no_pages_observed',
+          'execution_status': 'partial' if any(item.get('reason')=='rate_limited' for item in source.get('skipped',[])) else
+                              'observed' if any(p.get('status') is not None for p in pages) else 'no_pages_observed',
           'project':{'id':config.get('project'),'website':website,'region':config.get('region'),'platform':config.get('platform')},
           'source':source,'pages':pages,'resources':resources,'findings':findings(pages,resources,website)}
+    probe = source.get('soft404_probe')
+    if probe and probe['final_status'] == 200:
+        data['findings'].append({'id':'soft404_review:'+url_key(website),'check':'soft404_review','url':website,
+                                 'severity':'medium','evidence_status':'hypothesis','evidence_file':probe['body_file'],
+                                 'observation':'Тестовый несуществующий URL вернул конечный HTTP 200.',
+                                 'action':'Проверить шаблон ошибки и исключить редирект отсутствующих адресов на общую страницу.',
+                                 'acceptance':'Новый несуществующий адрес возвращает 404 или 410.'})
     write_json(output/'snapshot.json',data)
     (output/'REPORT.md').write_text(audit_markdown(data),encoding='utf-8')
     with (output/'actions.csv').open('w',encoding='utf-8-sig',newline='') as stream:
@@ -522,6 +622,17 @@ def compare_snapshots(before,after):
         if key in new:
             state['persistent'].append(item);continue
         page=observed.get(item['url'])
+        if item['check'] == 'soft404_review':
+            probe = after.get('source',{}).get('soft404_probe') or {}
+            state['resolved' if probe.get('final_status') in (404,410) else 'not_rechecked'].append(item)
+            continue
+        if item['check'] in INDEX_CHECKS:
+            field = INDEX_CHECKS[item['check']]
+            clear = page and page.get(field) == 'clear'
+            if field == 'index_directive':
+                clear = clear and page.get('status') == 200 and page.get('yandex_crawl') != 'blocked'
+            state['resolved' if clear else 'not_rechecked'].append(item)
+            continue
         html_check=item['check'] not in ('http_error','http_mirror_200','temporary_redirect','fetch_unknown','sitemap_invalid','sitemap_http')
         if not page or page.get('status') is None or (html_check and (page.get('status')!=200 or not page.get('html_available'))):
             state['not_rechecked'].append(item)
