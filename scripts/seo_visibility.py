@@ -6,9 +6,10 @@ import io
 from pathlib import Path
 import math
 import re
-from urllib.parse import urljoin, urlsplit, urlunsplit, unquote_plus
+from urllib.parse import urljoin, urlsplit
 
-from seo_core import new_output, project_config, read_json, sha, write_json, md_escape
+from seo import GROWTH_RULES_VERSION as RULES_VERSION
+from seo_core import clean_url, new_output, project_config, read_json, sha, write_json, md_escape
 
 
 FIELDS = {
@@ -18,7 +19,7 @@ FIELDS = {
     'position': ('position', 'позиция', 'средняя позиция'),
 }
 SCHEMA = 'seo-yandex/visibility/1'
-RULES_VERSION = '1'
+
 
 
 def canonical_url(value, website, allowed):
@@ -27,15 +28,15 @@ def canonical_url(value, website, allowed):
     parts = urlsplit(urljoin(website, value))
     if parts.scheme not in ('http','https') or parts.hostname not in allowed or parts.username or parts.password or parts.port:
         raise ValueError('В таблице есть адрес вне проекта.')
-    # Drop only known tracking keys. Keep path, host, trailing slash and content parameters.
-    query = '&'.join(pair for pair in parts.query.split('&') if not re.fullmatch(
-        r'utm_.*|gclid|yclid|fbclid|ymclid', unquote_plus(pair.split('=',1)[0]), re.I))
-    return urlunsplit((parts.scheme, parts.netloc.lower(), parts.path or '/', query, ''))
+    return clean_url(parts.geturl())
 
 
 def csv_source(path, limit=12_000_000):
-    with Path(path).open('rb') as stream:
-        content = stream.read(limit+1)
+    if hasattr(path,'read'):
+        content = path.read(limit+1)
+    else:
+        with Path(path).open('rb') as stream:
+            content = stream.read(limit+1)
     if len(content)>limit:
         raise ValueError('Файл превышает лимит 12 МБ.')
     try:
@@ -174,13 +175,13 @@ def load_input(path, website):
     return data
 
 
-def confirmed_leads(path, website, allowed, current):
+def confirmed_leads(path, website, allowed, current, source='yandex_organic', mixed=False):
     if not path:
         return None, {}
     if not current:
         raise ValueError('Для сверки обращений выбери текущий поисковый срез.')
     content, reader = csv_source(path)
-    if not {'date','url','region','source','leads'} <= set(reader.fieldnames or []):
+    if sorted(reader.fieldnames or []) != ['date','leads','region','source','url']:
         raise ValueError('CSV обращений должен содержать date, url, region, source, leads.')
     seen = set()
     counts = defaultdict(int)
@@ -191,14 +192,21 @@ def confirmed_leads(path, website, allowed, current):
         day = input_date(row['date']).isoformat()
         if day not in days or row['region'].strip().casefold() != current['region'].casefold():
             raise ValueError('Даты и регион обращений должны соответствовать текущему поисковому срезу.')
-        if row['source'].strip().casefold() != 'yandex_organic':
-            raise ValueError('В CSV нужны только подтверждённые обращения из yandex_organic.')
-        url = canonical_url(row['url'],website,allowed)
+        channel = row['source'].strip().casefold()
+        if channel not in ('google_organic','yandex_organic') or (not mixed and channel!=source):
+            raise ValueError('CSV обращений содержит неподходящий источник.')
+        raw = row['url'].strip()
+        url = canonical_url(raw,website,allowed)
+        if mixed and (urlsplit(raw).scheme not in ('http','https') or not urlsplit(raw).hostname or urlsplit(url).query or urlsplit(raw).fragment):
+            raise ValueError('CSV обращений требует полный URL сайта без параметров, кроме рекламных меток.')
         amount = parse_number(row['leads'])
-        if amount != int(amount) or (url,day) in seen:
+        if amount != int(amount) or (channel,url,day) in seen:
             raise ValueError('Укажи одно целое число обращений на дату и URL.')
-        seen.add((url,day))
-        counts[url] += int(amount)
+        seen.add((channel,url,day))
+        if channel == source:
+            counts[url] += int(amount)
+    if mixed and not counts:
+        raise ValueError('CSV обращений не содержит выбранного поискового источника.')
     return content, dict(counts)
 
 
@@ -361,7 +369,7 @@ def growth(config_path, output, current_path=None, before_path=None, audit_path=
     if leads_source is not None:
         (output/'confirmed-leads.csv').write_bytes(leads_source)
     windows_used = [{k:rec[k] for k in ('begin','end','region','timezone','source_sha256')} for rec in (current,before) if rec]
-    write_json(output/'growth.json',dict(website=website,rules_version=RULES_VERSION,windows=windows_used,
+    write_json(output/'growth.json',dict(website=website,rules_version=RULES_VERSION,evaluated_on=date.today().isoformat(),windows=windows_used,
                                         audit_date=tech.get('created_at'),index_date=indexed.get('observed'),
                                         warnings=warnings,comparable=comparable,pages=page_map,formats=formats,
                                         leads_sha256=sha(leads_source) if leads_source is not None else None,

@@ -11,6 +11,12 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 from seo_core import new_output, now, project_config, read_json, sha, write_json
 
+LANDING_DIMS = ['ym:s:startURLProto','ym:s:startURLDomain','ym:s:startURLPath']
+HUMAN = "ym:s:isRobot=='No'"
+ORGANIC = HUMAN+" AND ym:s:lastTrafficSource=='organic'"
+GOAL_FILTERS = {'human':HUMAN,'organic':ORGANIC,**{
+    engine:ORGANIC+f" AND ym:s:lastSearchEngine=='{engine}'" for engine in ('google','yandex')}}
+
 BASE_METRICS = ['ym:s:visits','ym:s:users','ym:s:bounceRate','ym:s:pageDepth','ym:s:avgVisitDurationSeconds']
 SAFE_SOURCE_KINDS = ('env','dotenv','local_secret_file')
 
@@ -106,6 +112,12 @@ def export_metrica(config_path,output,date1,date2,goal_ids=None,goal_breakdown='
     if any(not g.isdigit() or int(g)<=0 for g in selected):
         raise ValueError('Goal IDs must be positive integers.')
     dimensions_by_kind={'source':'ym:s:lastTrafficSource','landing':'ym:s:startURLPath','month':'ym:s:datePeriodmonth'}
+    if goal_scope=='google' and not selected:
+        raise ValueError('Укажи ID целей для сегмента Google.')
+    if goal_scope not in GOAL_FILTERS:
+        raise ValueError('Неизвестный сегмент целей Метрики.')
+    if goal_scope in ('google','yandex'):
+        dimensions_by_kind['landing']=','.join(LANDING_DIMS)
     if goal_breakdown not in dimensions_by_kind:raise ValueError('Unsupported goal breakdown.')
     config,website,_=project_config(config_path)
     start,end=date.fromisoformat(date1),date.fromisoformat(date2)
@@ -150,11 +162,7 @@ def export_metrica(config_path,output,date1,date2,goal_ids=None,goal_breakdown='
     manifest['selected_goal_ids']=selected
     manifest['goal_breakdown']=goal_breakdown if selected else None
     manifest['goal_scope']=goal_scope if selected else None
-    human="ym:s:isRobot=='No'"
-    organic=human+" AND ym:s:lastTrafficSource=='organic'"
-    goal_filters={'human':human,'organic':organic,'yandex':organic+" AND ym:s:lastSearchEngine=='yandex'"}
-    if goal_scope not in goal_filters:
-        raise ValueError('Неизвестный сегмент целей Метрики.')
+    human,organic=HUMAN,ORGANIC
     plan=[('human_totals','',human),('organic_totals','',organic),
           ('human_months','ym:s:datePeriodmonth',human),('organic_months','ym:s:datePeriodmonth',organic),
           ('human_sources','ym:s:lastTrafficSource',human),
@@ -179,7 +187,7 @@ def export_metrica(config_path,output,date1,date2,goal_ids=None,goal_breakdown='
                 metrics=['ym:s:visits']+[m for goal in selected[offset:offset+6] for m in
                     (f'ym:s:goal{goal}visits',f'ym:s:goal{goal}reaches',f'ym:s:goal{goal}conversionRate')]
                 name='selected_goals_'+goal_breakdown+'_'+str(offset//6+1)
-                payload,params=reporting(token,counter,date1,date2,dimensions_by_kind[goal_breakdown],goal_filters[goal_scope],metrics)
+                payload,params=reporting(token,counter,date1,date2,dimensions_by_kind[goal_breakdown],GOAL_FILTERS[goal_scope],metrics)
                 save(name,payload,params)
                 if stop_if_needed(name,payload):break
     return summarize_metrica(out,out/'summary',allow_child_output=True)
@@ -243,7 +251,10 @@ def summarize_metrica(directory,output,allow_child_output=False):
                     'goal_id':goal,'sessions':mapped.get('ym:s:visits'),
                     'goal_visits':mapped.get(metric),'goal_reaches':mapped.get(f'ym:s:goal{goal}reaches'),
                     'conversion_percent':mapped.get(f'ym:s:goal{goal}conversionRate')})
+        query=data.get('query',{})
         breakdowns.append({'file':name+'.json','quality':report_quality(data),'rows':rows,
+                           'query':{k:query.get(k) for k in ('date1','date2','ids','dimensions','filters','attribution','metrics')},
+                           'totals':dict(zip(metrics,data.get('totals') or [])),
                            'scope':manifest.get('goal_scope') or 'human'})
     result={'schema_version':'seo-yandex/1','kind':'metrica_summary','created_at':now(),
             'counter_id':counter.get('id') or next(iter(ids),None),'site':counter.get('site',manifest.get('website')),
@@ -251,6 +262,7 @@ def summarize_metrica(directory,output,allow_child_output=False):
             'execution_status':'partial' if manifest.get('stopped_early') or any(q['collection_error'] or q['pagination_error'] for q in quality) else 'complete',
             'stop_reason':manifest.get('stop_reason'),
             'human':baseline(human),'organic_including_maps':baseline(organic),
+            'selected_goal_ids':manifest.get('selected_goal_ids',[]),
             'goals':goals,'goal_breakdowns':breakdowns,'quality':quality,'input_directory':str(directory),
             'limitations':['Goal visits and reaches are not confirmed leads or contracts.',
                            'Users overlap between grouped rows; do not sum them.',
@@ -277,6 +289,13 @@ def summarize_metrica(directory,output,allow_child_output=False):
         lines.append(f"| {goal['id']} / {goal['name']} | {goal['visits'] if goal['visits'] is not None else 'не получено'} | {goal['reaches'] if goal['reaches'] is not None else 'не получено'} | {goal['interpretation']} |")
     if breakdowns:
         lines+=['','Разрезы выбранных целей: goal-breakdowns.csv. Качество каждой части сохранено в JSON; повторяющиеся визиты разных частей не суммировать.']
+        for part in breakdowns:
+            lines.extend(['',f"Сегмент {part['scope']} · {part['file']} · визиты {part['totals'].get('ym:s:visits','—')}, в детализации {part['quality']['visible_rows_sum']}."])
+            for key,number in part['totals'].items():
+                match=re.fullmatch(r'ym:s:goal(\d+)visits',key)
+                if match:
+                    goal=match.group(1)
+                    lines.append(f"- Цель {goal} · целевые визиты {number}, достижения {part['totals'].get('ym:s:goal'+goal+'reaches','—')}.")
     restricted=[q for q in quality if q['contains_sensitive_data']]
     errors=[q for q in quality if q['collection_error'] or q['pagination_error']]
     lines += ['','## Качество и ограничения','',f'Ответов с признаком ограничения детализации: {len(restricted)}; ошибок/неполной пагинации: {len(errors)}.',
