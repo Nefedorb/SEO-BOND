@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 SCHEMA_VERSION = 'seo-yandex/1'
-TOOL_VERSION = '0.11.0'
+TOOL_VERSION = '0.12.0'
 GROWTH_RULES_VERSION = '2'
 
 
@@ -21,7 +21,7 @@ def doctor():
     return {'tool':'seo-yandex','version':TOOL_VERSION,'growth_rules_version':GROWTH_RULES_VERSION,'schema_version':SCHEMA_VERSION,'python':sys.version.split()[0],
             'dependencies':packages,'core_ready':all(packages.values()),'capability_scope':'This CLI only; external integrations listed separately.',
             'integrations':{'wordstat':wordstat_client,'google':status()},
-            'capabilities':{'offline_audit':True,'public_readonly_audit':True,'catalog_coverage':True,'bot_log_import':True,'bounded_batches':True,'snapshot_diff':True,'release_recheck':True,'link_graph':True,'rendered_dom_compare':True,'lighthouse_series':True,
+            'capabilities':{'offline_audit':True,'public_readonly_audit':True,'full_report_coverage':True,'catalog_coverage':True,'bot_log_import':True,'bounded_batches':True,'snapshot_diff':True,'release_recheck':True,'link_graph':True,'rendered_dom_compare':True,'lighthouse_series':True,
                             'lighthouse_crux_import':True,'metrica_aggregate_import':True,
                             'metrica_readonly_export':'requires configured project credential',
                             'metrica_period_comparison':True,'metrica_selected_goal_breakdown':True,'organic_conversions':True,
@@ -46,6 +46,11 @@ def main(argv=None):
     audit.add_argument('--max-pages',type=int,default=25)
     audit.add_argument('--url',help='Single-page live mode. No automatic publication.')
     audit.add_argument('--batch',help='Only request pages in an approved local batch.json.')
+    full=commands.add_parser('full-report',help='Assemble or verify evidence coverage before rendering a full audit.')
+    full.add_argument('--input',required=True,help='Local coverage.json with sources and scope.')
+    target=full.add_mutually_exclusive_group(required=True)
+    target.add_argument('--output',help='New directory for REPORT.md and coverage-check.json.')
+    target.add_argument('--report',help='Verify the Markdown that will be rendered to PDF.')
     cat=commands.add_parser('catalog',help='Combine local URL inventories, snapshots, crawler logs and page metrics.')
     for flag in ('project','output','inventory','bot-log','page-metrics','conversions'):
         cat.add_argument('--'+flag,required=flag in ('project','output'))
@@ -146,6 +151,9 @@ def main(argv=None):
             result={'output':str(Path(args.output).resolve()),'kind':data['kind'],'mode':data['mode'],
                     'pages':len(data['pages']),'findings':len(data['findings']),'source':data['source'],
                     'execution_status':data['execution_status']}
+        elif args.command=='full-report':
+            from seo_full_report import full_report
+            result=full_report(args.input,args.output,args.report)
         elif args.command=='catalog':
             from seo_catalog import catalog
             result=catalog(**{k:v for k,v in vars(args).items() if k!='command'})
