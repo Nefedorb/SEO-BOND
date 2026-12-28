@@ -2,7 +2,10 @@ import json
 
 import pytest
 
-from seo_full_report import BLOCKS, COVERAGE, CONVERSIONS, NEXT, TARGETS, TRUST, full_report
+from seo_full_report import (BLOCKS, COVERAGE, CONVERSIONS, LEGACY_SCHEMA, NEXT,
+                             SCHEMA, TARGETS, TRUST, TRUST_SUMMARY, full_report, headings)
+from seo_trust import trust_audit
+from test_trust import assessed, external, prepare, save_review
 
 
 SITE = 'https://example.com/'
@@ -28,7 +31,7 @@ def audit(tmp_path):
     checks['trust']['section'] = TRUST
     for key in ('metrica', 'gsc'):
         checks[key] = {'status': 'not_connected', 'result': 'Источник не подключён к проекту.'}
-    return tmp_path, dict(schema='seo-bond/full-report/1', website=SITE, draft='draft.md',
+    return tmp_path, dict(schema=SCHEMA, website=SITE, draft='draft.md',
                           evidence_dirs=['evidence'], checks=checks, actions=[{
                               'title': 'Сверить страницу', 'url': SITE, 'check': 'technical',
                               'basis': 'Технический снимок', 'acceptance': 'Получен HTTP 200.',
@@ -46,6 +49,7 @@ def test_full_report_discloses_unconnected_sources_and_guards_pdf_input(audit):
     assert '| Яндекс Метрика | Не подключено |' in markdown
     assert '| Google Search Console | Не подключено |' in markdown
     assert f'## {NEXT}' in markdown and 'Получен HTTP 200.' in markdown
+    assert 'Ведомость доверия не собрана. Данные не переданы.' in markdown
     assert full_report(manifest, report=report)['valid']
     report.write_text(markdown.replace('## Техника\n\nСайт ответил.',
                                        '## Другой раздел\n\n```\n## Техника\n```'), encoding='utf-8')
@@ -99,3 +103,79 @@ def test_hidden_landings_unknown_index_and_real_zero_survive_rendering(audit):
     save(tmp / 'evidence/conversions.json', summary)
     with pytest.raises(ValueError, match='другому сайту'):
         full_report(manifest, output=tmp / 'second')
+
+
+@pytest.fixture
+def audit_with_trust(audit):
+    tmp, config = audit
+    snapshot, _, review = prepare(tmp)
+    review['evidence'] = [external()]
+    for item in review['items']:
+        item.update(observation='На снимке нет документа о процессе.',
+                    action='Запросить регламент и дату последнего обновления.')
+    assessed(review['items'][0])
+    review['items'][1].update(state='na', na_reason='Страница справочная, условий заказа на ней нет.')
+    review_path = 'evidence/trust/trust-review.json'
+    trust_audit(snapshot, tmp / 'evidence/trust', 'local-service', 'ru-SPb',
+                review_path=save_review(tmp, review))
+    (tmp / 'evidence/snapshot.json').write_bytes(snapshot.read_bytes())
+    config['checks']['trust'].update(status='partial', review=review_path, files=[review_path])
+    manifest = tmp / 'coverage.json'
+    save(manifest, config)
+    return tmp, manifest, tmp / review_path
+
+
+def test_full_report_includes_review_counts_and_checks_pdf_source(audit_with_trust):
+    tmp, manifest, review_path = audit_with_trust
+    full_report(manifest, output=tmp / 'out')
+    report = tmp / 'out/REPORT.md'
+    markdown = report.read_text(encoding='utf-8')
+    summary = headings(headings(markdown)[TRUST], level=3)[TRUST_SUMMARY]
+    data = json.loads(review_path.read_text(encoding='utf-8'))
+    assert 'Оценка ограничена открытыми сведениями.' in headings(markdown)[TRUST]
+    assert '| Подтверждено в проверенной области | 1 |' in summary
+    assert '| Неприменимо | 1 |' in summary
+    assert f"| Нужны доказательства | {len(data['items']) - 2} |" in summary
+    assert full_report(manifest, report=report)['valid']
+    report.write_text(markdown.replace('| Неприменимо | 1 |', '| Неприменимо | 0 |'), encoding='utf-8')
+    with pytest.raises(ValueError, match='Сводка ведомости доверия'):
+        full_report(manifest, report=report)
+
+
+@pytest.mark.parametrize(('defect', 'error'), [
+    ('missing', 'пропущены'),
+    ('unknown', 'нужное доказательство'),
+    ('na', 'неприменимости'),
+    ('foreign_snapshot', 'другому снимку'),
+])
+def test_full_report_rejects_unexplained_or_incomplete_trust_review(audit_with_trust, defect, error):
+    tmp, manifest, review_path = audit_with_trust
+    result = json.loads(review_path.read_text(encoding='utf-8'))
+    if defect == 'missing':
+        result['items'].pop()
+    elif defect == 'unknown':
+        next(item for item in result['items'] if item['state'] == 'unknown')['action'] = ''
+    elif defect == 'na':
+        next(item for item in result['items'] if item['state'] == 'na')['na_reason'] = ''
+    else:
+        result['snapshot_sha256'] = '0' * 64
+    save(review_path, result)
+    with pytest.raises(ValueError, match=error):
+        full_report(manifest, output=tmp / 'out')
+    assert not (tmp / 'out').exists()
+
+
+def test_legacy_manifest_can_verify_an_archived_report_but_cannot_build_a_new_one(audit):
+    tmp, config = audit
+    manifest = tmp / 'coverage.json'
+    save(manifest, config)
+    full_report(manifest, output=tmp / 'out')
+    report = tmp / 'out/REPORT.md'
+    markdown = report.read_text(encoding='utf-8').replace(
+        f'\n\n### {TRUST_SUMMARY}\n\nВедомость доверия не собрана. Данные не переданы.', '')
+    report.write_text(markdown, encoding='utf-8')
+    config['schema'] = LEGACY_SCHEMA
+    save(manifest, config)
+    assert full_report(manifest, report=report)['valid']
+    with pytest.raises(ValueError, match=SCHEMA):
+        full_report(manifest, output=tmp / 'new')

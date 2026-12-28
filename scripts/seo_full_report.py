@@ -7,7 +7,8 @@ from urllib.parse import urlsplit
 from seo_core import new_output, read_json, write_json
 
 
-SCHEMA = 'seo-bond/full-report/1'
+SCHEMA = 'seo-bond/full-report/2'
+LEGACY_SCHEMA = 'seo-bond/full-report/1'
 BLOCKS = {
     'technical': 'Техника и обход', 'index': 'Индексация',
     'webmaster': 'Яндекс Вебмастер', 'metrica': 'Яндекс Метрика',
@@ -36,6 +37,7 @@ CONVERSIONS = 'Поисковые входы и обращения'
 TARGETS = 'Карта целевых страниц'
 NEXT = 'Три следующих действия'
 TRUST = 'Доверие · ЭПОС Яндекса и E-E-A-T Google'
+TRUST_SUMMARY = 'Сводка ведомости доверия'
 
 
 def required_text(value, label):
@@ -63,12 +65,10 @@ def table(headers, rows):
     return '\n'.join([line(headers), line(['---'] * len(headers)), *(line(row) for row in rows)])
 
 
-def headings(markdown):
-    """Return sections under real level-two Markdown headings, excluding fenced code."""
-    sections = {}
-    current = None
+def heading_indexes(lines, level):
+    pattern = re.compile(r'^' + '#' * level + r'[ \t]+(.+?)\s*$')
     fence = None
-    for line in markdown.splitlines():
+    for index, line in enumerate(lines):
         marker = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)$', line)
         if marker:
             if fence is None:
@@ -76,22 +76,28 @@ def headings(markdown):
             elif (marker[1][0] == fence[0] and len(marker[1]) >= len(fence)
                   and not marker[2].strip()):
                 fence = None
-        if fence is None and (heading := re.match(r'^##[ \t]+(.+?)\s*$', line)):
-            current = heading[1]
-            if current in sections:
-                raise ValueError(f'Заголовок главы повторяется — {current}.')
-            sections[current] = []
-        elif current is not None:
-            sections[current].append(line)
-    return {key: '\n'.join(lines).strip() for key, lines in sections.items()}
+        if fence is None and (heading := pattern.match(line)):
+            yield index, heading[1]
 
 
-def expected_blocks(manifest_path):
+def headings(markdown, level=2):
+    lines = markdown.splitlines()
+    markers = list(heading_indexes(lines, level))
+    sections = {}
+    for (start, name), (end, _) in zip(markers, markers[1:] + [(len(lines), '')]):
+        if name in sections:
+            raise ValueError(f'Заголовок главы повторяется — {name}.')
+        sections[name] = '\n'.join(lines[start + 1:end]).strip()
+    return sections
+
+
+def expected_blocks(manifest_path, verifying=False):
     path = Path(manifest_path).resolve()
     root = path.parent
     config = read_json(path)
-    if config.get('schema') != SCHEMA:
-        raise ValueError('Укажи схему seo-bond/full-report/1.')
+    schema = config.get('schema')
+    if schema != SCHEMA and not (verifying and schema == LEGACY_SCHEMA):
+        raise ValueError(f'Для сборки нового отчёта укажи схему {SCHEMA}.')
     website = required_text(config.get('website'), 'website')
     url = urlsplit(website)
     if url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password:
@@ -143,7 +149,45 @@ def expected_blocks(manifest_path):
         TARGETS: targets_block(website, checks['targets'], paths['targets']),
         NEXT: actions_block(config, checks),
     }
-    return config, root, blocks, substantive
+    trust_summary = trust_block(website, checks['trust'], paths, root) if schema == SCHEMA else None
+    return config, root, blocks, substantive, trust_summary
+
+
+def trust_block(website, entry, paths, root):
+    if entry['status'] not in ('measured', 'partial'):
+        if entry.get('review'):
+            raise ValueError('Укажи фактический статус результата проверки доверия.')
+        return 'Ведомость доверия не собрана. ' + render_cell(entry['result'])
+    from seo_trust import validate_full_audit_review
+
+    if not entry.get('review'):
+        raise ValueError('Укажи в trust.review итоговый trust-review.json после ручной проверки.')
+    file = local_path(root, entry['review'])
+    if file not in paths['trust'] or file.name != 'trust-review.json':
+        raise ValueError('Зарегистрируй выбранный trust-review.json в trust.files.')
+    result = read_json(file)
+    if result.get('website') != website:
+        raise ValueError('Ведомость доверия относится к другому сайту.')
+    coverage = validate_full_audit_review(result)
+    snapshots = {f for f in paths['technical'] + paths['trust'] if f.name == 'snapshot.json'}
+    if snapshots and not any(hashlib.sha256(f.read_bytes()).hexdigest() == result['snapshot_sha256']
+                             for f in snapshots):
+        raise ValueError('Ведомость доверия относится к другому снимку. Зарегистрируй использованный snapshot.json.')
+    counts = coverage['states']
+    candidates = result['candidate_coverage']
+    if entry['status'] == 'measured' and (counts['unknown'] or counts['partial'] or candidates['truncated']):
+        raise ValueError('Для частичной оценки доверия или ограниченной выборки укажи trust.status partial.')
+    labels = {'pass': 'Подтверждено в проверенной области', 'partial': 'Подтверждено частично',
+              'fail': 'Есть несоответствие', 'unknown': 'Нужны доказательства', 'na': 'Неприменимо'}
+    return '\n\n'.join([
+        f"Разобрано строк — {len(result['items'])}. Применимых — {coverage['applicable']}. "
+        f"Есть содержательная оценка — {coverage['assessed']}.",
+        table(('Статус', 'Строк'), ((label, counts[state]) for state, label in labels.items())),
+        f"Страниц в ведомости — {len(result['pages'])}. "
+        f"Фрагментов в ведомости — {candidates['included']} из {candidates['detected']} найденных кандидатов.",
+        'Ведомость с доказательствами, причинами неприменимости и запросами — '
+        + render_cell(file.relative_to(root).as_posix()) + '.',
+    ])
 
 
 def result_files(files, name, website):
@@ -254,7 +298,7 @@ def actions_block(config, checks):
     return '\n\n'.join(lines)
 
 
-def verify(markdown, blocks, substantive):
+def verify(markdown, blocks, substantive, trust_summary):
     sections = headings(markdown)
     for title, body in blocks.items():
         if sections.get(title) != body.strip():
@@ -262,24 +306,32 @@ def verify(markdown, blocks, substantive):
     for key, title in substantive.items():
         if not sections.get(title):
             raise ValueError(f'Результат {key} ссылается на отсутствующую или пустую главу «{title}».')
+    if trust_summary is not None and headings(sections[TRUST], level=3).get(TRUST_SUMMARY) != trust_summary:
+        raise ValueError('Сводка ведомости доверия отсутствует или изменена. Собери отчёт из манифеста.')
 
 
 def full_report(manifest, output=None, report=None):
     if (output is None) == (report is None):
         raise ValueError('Укажи либо --output для сборки, либо --report для проверки.')
-    config, root, blocks, substantive = expected_blocks(manifest)
+    config, root, blocks, substantive, trust_summary = expected_blocks(manifest, verifying=report is not None)
     if report:
         markdown = Path(report).read_text(encoding='utf-8-sig')
     else:
         draft = local_path(root, config['draft']).read_text(encoding='utf-8-sig')
-        cover_end = list(re.finditer(r'(?m)^##[ \t]+', draft))
-        if len(cover_end) < 2:
+        lines = draft.splitlines()
+        markers = list(heading_indexes(lines, level=2))
+        if len(markers) < 2:
             raise ValueError('Черновик должен иметь заголовок, первую главу для обложки и основную часть.')
-        start = cover_end[1].start()
+        for (_, name), (end, _) in zip(markers, markers[1:] + [(len(lines), '')]):
+            if name == TRUST:
+                lines[end:end] = ['', f'### {TRUST_SUMMARY}', '', trust_summary, '']
+                break
+        start = markers[1][0]
         fragment = lambda key: f'## {key}\n\n{blocks[key]}\n\n'
-        markdown = draft[:start].rstrip() + '\n\n' + fragment(COVERAGE) + fragment(NEXT) + draft[start:].rstrip()
+        markdown = '\n'.join(lines[:start]).rstrip() + '\n\n' + fragment(COVERAGE) + fragment(NEXT)
+        markdown += '\n'.join(lines[start:]).rstrip()
         markdown += '\n\n' + ''.join(fragment(key) for key in (CONVERSIONS, TARGETS))
-    verify(markdown, blocks, substantive)
+    verify(markdown, blocks, substantive, trust_summary)
     result = {'valid': True, 'website': config['website'], 'checks': len(config['checks']),
               'sections': list(blocks), 'report_sha256': hashlib.sha256(markdown.encode('utf-8')).hexdigest()}
     if output:

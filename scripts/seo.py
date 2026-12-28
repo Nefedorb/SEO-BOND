@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 SCHEMA_VERSION = 'seo-yandex/1'
-TOOL_VERSION = '0.12.0'
+TOOL_VERSION = '0.13.0'
 GROWTH_RULES_VERSION = '2'
 
 

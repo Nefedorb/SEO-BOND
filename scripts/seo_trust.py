@@ -338,6 +338,58 @@ def apply_review(template, review_path, data, copies):
     return sha(review_path.read_bytes())
 
 
+def review_coverage(items):
+    states = Counter(item['state'] for item in items)
+    applicable = len(items) - states['na']
+    assessed = sum(states[state] for state in ('pass', 'partial', 'fail'))
+    return {'states': {state: states[state] for state in STATES},
+            'assessed': assessed, 'applicable': applicable,
+            'assessed_percent': round(assessed * 100 / applicable, 1) if applicable else None}
+
+
+def validate_full_audit_review(result):
+    """Require a disposition for every criterion in the declared offline review."""
+    digest = result.get('review_sha256')
+    if (result.get('schema_version') != REVIEW_SCHEMA or result.get('kind') != 'trust_review'
+            or result.get('focus') != 'all' or not isinstance(digest, str)
+            or not re.fullmatch(r'[0-9a-f]{64}', digest)):
+        raise ValueError('Для полного аудита запусти trust-audit с --focus all и заполненным --review.')
+    template = review_template(result, result['profile'], result['market'], 'all')
+    identity = lambda item: (item['id'], item['url'], item['scope'])
+    actual = [identity(item) for item in result['items']]
+    expected = {identity(item) for item in template['items']}
+    if len(actual) != len(expected) or set(actual) != expected:
+        raise ValueError('В ведомости доверия пропущены, заменены или продублированы строки шаблона.')
+    evidence = {entry['id'] for entry in result['evidence']}
+    fields = {
+        'unknown': ('observation', 'action'),
+        'na': ('na_reason',),
+        'pass': ('observation',),
+        'partial': ('observation', 'action', 'acceptance'),
+        'fail': ('observation', 'action', 'acceptance'),
+    }
+    for item in result['items']:
+        state = item['state']
+        if state not in fields:
+            raise ValueError('В ведомости доверия есть неизвестный статус строки.')
+        if any(not isinstance(item.get(key), str) or not item[key].strip() for key in fields[state]):
+            raise ValueError(f'В строке {item["id"]} ведомости доверия заполни {", ".join(fields[state])}. '
+                             'Для unknown укажи причину и нужное доказательство, для na — причину неприменимости.')
+        if state in ('pass', 'partial', 'fail'):
+            refs = item['evidence_refs']
+            if not refs or not set(refs) <= evidence:
+                raise ValueError(f'В строке {item["id"]} ведомости доверия укажи доказательство.')
+    coverage = review_coverage(result['items'])
+    if result['coverage'] != coverage:
+        raise ValueError('Счётчики ведомости доверия не совпадают со статусами строк.')
+    candidates = result['candidate_coverage']
+    detected, included = candidates['detected'], candidates['included']
+    if (included != len(result['claim_candidates']) or detected < included
+            or candidates['truncated'] != (detected > included)):
+        raise ValueError('Охват кандидатов в обещания не совпадает с ведомостью.')
+    return coverage
+
+
 def trust_audit(snapshot_path, output, profile, market, focus='all', review_path=None, max_claims=100):
     if profile not in PROFILES or focus not in ('all', 'page', 'reputation', 'claims'):
         raise ValueError('Unsupported trust profile or focus.')
@@ -346,16 +398,14 @@ def trust_audit(snapshot_path, output, profile, market, focus='all', review_path
     data, copies = inventory(snapshot_path, max_claims)
     template = review_template(data, profile, market, focus)
     review_hash = apply_review(template, review_path, data, copies) if review_path else None
-    counts = Counter(i['state'] for i in template['items'])
-    eligible = len(template['items']) - counts['na']
-    reviewed = sum(counts[s] for s in ('pass', 'partial', 'fail'))
+    coverage = review_coverage(template['items'])
+    counts = coverage['states']
+    eligible, reviewed = coverage['applicable'], coverage['assessed']
     result = {'schema_version': REVIEW_SCHEMA, 'kind': 'trust_review', 'created_at': now(),
         'website': data['website'], 'profile': profile, 'market': market, 'focus': focus,
         'status': 'needs_review' if counts['unknown'] or not template['items'] else 'reviewed',
         'snapshot_sha256': data['snapshot_sha256'], 'snapshot_observed_at': data['snapshot_observed_at'],
-        'review_sha256': review_hash, 'coverage': {'states': {s: counts[s] for s in STATES},
-            'assessed': reviewed, 'applicable': eligible,
-            'assessed_percent': round(reviewed * 100 / eligible, 1) if eligible else None},
+        'review_sha256': review_hash, 'coverage': coverage,
         'pages': data['pages'], 'excluded_resources': data['excluded_resources'], 'claim_candidates': data['claim_candidates'],
         'candidate_coverage': data['candidate_coverage'], 'items': template['items'], 'evidence': data['evidence'],
         'limitations': ['Нет рейтинга E-E-A-T, прогноза позиций или вероятности ИИ-цитирования.',
